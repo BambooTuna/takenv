@@ -7,7 +7,7 @@ python = "3.12.13"
 go = "1.23.11"
 rust = "1.87.0"
 java = "openjdk-17"
-bun = "1.3.3"
+bun = "1.4.4"
 
 # パッケージマネージャ
 pnpm = "10.13.1"
@@ -24,6 +24,7 @@ ripgrep = "14.1.1"
 
 # クラウド・インフラ
 awscli = "2.13.37"
+"pipx:azure-cli" = "latest"
 gcloud = "565.0.0"
 terraform = "1.14.9"
 sops = "3.12.2"
@@ -31,11 +32,15 @@ sops = "3.12.2"
 "aqua:cloudflare/cloudflared" = "latest"
 # Google Workspace 操作 CLI (実行コマンド名は `gog`)
 "github:openclaw/gogcli" = "0.34.1"
+# HubSpot CLI (実行コマンド名は `hs`、addhub の public app deploy 用)
+"npm:@hubspot/cli" = "latest"
+# Slack CLI (App manifest の更新 `slack manifest update` 等。addhub の Slack App 管理用)
+"github:slackapi/slack-cli" = "4.13.0"
 
 # AIエージェント（Claude Code は bootstrap.sh で公式インストーラから導入）
 "npm:@openai/codex" = "latest"
 "npm:@google/gemini-cli" = "latest"
-# CLIProxyAPI は docker-compose.yml で管理（eceasy/cli-proxy-api:v7.2.94）
+# CLIProxyAPI は docker-compose.yml で管理（eceasy/cli-proxy-api:v8.0.29）
 # btop は CPU 用途では mise 版 (musl 静的、GPU_SUPPORT=false) を使う。
 # GPU マシンでは scripts/gpu-setup が mise 版を uninstall して apt の GPU 対応版に差し替える。
 btop = "latest"
