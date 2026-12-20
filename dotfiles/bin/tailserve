@@ -474,6 +474,12 @@ class ServeHandler(SimpleHTTPRequestHandler):
             fs = os.fstat(f.fileno())
             file_size = fs.st_size
             ctype = self.guess_type(path)
+            # charset 無しだとブラウザが Shift_JIS 等に誤推定して日本語が化ける。
+            # HTML は <meta charset> で自己申告するので触らない (ヘッダーが meta を上書きしてしまうため)
+            if (ctype.startswith("text/") and ctype != "text/html") or ctype in (
+                "application/json", "application/yaml", "application/xml", "application/sql",
+            ):
+                ctype += "; charset=utf-8"
 
             start, end = 0, max(file_size - 1, 0)
             partial = False
