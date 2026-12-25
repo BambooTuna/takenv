@@ -49,3 +49,8 @@ github-cli = "latest"
 # chromium 本体は `mise x -- playwright install chromium` で ~/.cache/ms-playwright に導入
 "npm:playwright" = "latest"
 1password = "latest"
+
+# 3D アセット制作 (AI に bpy スクリプトで操作させる。`blender -b --python x.py`)
+# Mac 版は dmg 配布で mise からの導入が未検証のため Linux に限定する
+blender = { version = "5.2.5", os = ["linux"] }
+"npm:@openai/codex-security" = "latest"
