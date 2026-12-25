@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: link unlink doctor tailscale-up gpu-setup btop-gpu up help check-agent-config
+.PHONY: link unlink doctor tailscale-up gpu-setup btop-gpu up proxy help check-agent-config
 
 # リンク定義: <リンク先>:<リポジトリ内の相対パス>
 # herdr/mise はディレクトリにログ・認証情報等も置かれるため設定ファイルのみリンクする
@@ -142,6 +142,11 @@ tmuxui-setup:
 up:
 	@./scripts/up
 
+# cli-proxy-api だけを docker-compose.yml のバージョンに揃えて常駐させる
+proxy:
+	@./scripts/cli-proxy-config
+	@docker compose up -d cli-proxy-api
+
 help:
 	@echo "takenv — 開発環境構築リポジトリ"
 	@echo ""
@@ -166,6 +171,7 @@ help:
 	@echo "常駐サービス:"
 	@echo "  make up      - 普段起動しておきたい常駐サービスを foreground で一括起動 (Ctrl+C で全停止)"
 	@echo "                 サービス追加は scripts/up に1行足す"
+	@echo "  make proxy   - cli-proxy-api だけを docker-compose.yml のバージョンに揃えて常駐起動"
 	@echo ""
 	@echo "別プロジェクト:"
 	@echo "  irodori-tts/ - zero-shot voice cloning + 音声分解パイプライン。make -C irodori-tts help"

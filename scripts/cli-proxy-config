@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# cli-proxy-api の config.yaml を冪等に用意する。make up / make proxy から呼ばれる。
+# 使い方: scripts/cli-proxy-config [config.yaml のパス]
+set -euo pipefail
+
+CONFIG="${1:-${HOME}/.config/cli-proxy-api/config.yaml}"
+CONFIG_URL="https://raw.githubusercontent.com/router-for-me/CLIProxyAPI/main/config.example.yaml"
+
+# bind mount する実体が無いと Docker が空ディレクトリを掘ってしまい
+# `read /CLIProxyAPI/config.yaml: is a directory` で落ちる。その救済（空のときだけ rmdir）
+if [[ -d "$CONFIG" ]]; then
+	echo "▶ cli-proxy-api: $CONFIG が空ディレクトリなので撤去します"
+	rmdir "$CONFIG" || { echo "✗ cli-proxy-api: $CONFIG を撤去できません（中身あり）"; exit 1; }
+fi
+
+if [[ ! -f "$CONFIG" ]]; then
+	echo "▶ cli-proxy-api: config.yaml が無いので upstream から取得します"
+	mkdir -p "$(dirname "$CONFIG")"
+	curl -fsSL -o "$CONFIG" "$CONFIG_URL" || {
+		echo "✗ cli-proxy-api: config.example.yaml の取得に失敗しました ($CONFIG_URL)"
+		exit 1
+	}
+	echo "✓ cli-proxy-api: $CONFIG を作成しました"
+fi
+
+# 管理画面だけが自動更新されると本体と API バージョンがズレてログインできなくなるため止める。
+if ! grep -qE '^ +disable-auto-update-panel: *true' "$CONFIG"; then
+	grep -qE '^ +disable-control-panel:' "$CONFIG" || {
+		echo "✗ cli-proxy-api: $CONFIG に disable-control-panel が無いため、disable-auto-update-panel: true を手で追加してください"
+		exit 1
+	}
+	tmp="$(mktemp)"
+	trap 'rm -f "$tmp"' EXIT
+	awk '/^ +disable-auto-update-panel:/ { next }
+		{ print }
+		/^ +disable-control-panel:/ { match($0, /^ +/); print substr($0, 1, RLENGTH) "disable-auto-update-panel: true" }' "$CONFIG" >"$tmp"
+	(umask 077; cp "$CONFIG" "$CONFIG.bak")
+	cat "$tmp" >"$CONFIG" # mv だと bind mount 中の inode とパーミッションが変わる
+	echo "✓ cli-proxy-api: 管理画面の自動更新を止めました（変更前: $CONFIG.bak）"
+fi
+
+mkdir -p "${HOME}/.cli-proxy-api"
