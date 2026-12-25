@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""寝室マイク (FIFINE) で一晩録音し、リアルタイムの音量を btop 風に眺め、朝に寝言候補を切り出す。
+
+録音は Windows 側の ffmpeg.exe を Start-Process で独立起動するので、このコマンドや
+Claude のセッション、WSL が落ちても止まらない (PC 自体が落ちれば止まる。1 分ごとに
+ファイルを分けて失う量を抑える)。
+
+  sleeprec [start] [--until 08:55]   録音開始 (既に録音中ならそのまま) してビューアを開く。q でビューアだけ閉じる
+  sleeprec view                      ビューアだけ開く (外出先からは `tailscale ssh desktop` してこれ)
+  sleeprec status | stop
+  sleeprec report [dir] [--transcribe]  寝言候補を dir/clips に切り出し summary.json を書く (dir 省略時は最新の夜)
+  sleeprec notify [dir]              summary と音声 (最大 5 件) を addhub の notify_me で本人に通知する
+  sleeprec morning                   report --transcribe && notify (朝のタスク用)
+  sleeprec schedule [09:00]          毎朝 morning を走らせる Windows タスク SleepRec-Morning を登録する
+
+保存先: E:\\sleep\\YYYYMMDD_HHMM\\ (rec_*.ogg, level.log, clips/)
+"""
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import statistics
+import subprocess
+import sys
+import termios
+import time
+import tty
+from datetime import datetime, timedelta
+
+ROOT = "/mnt/e/sleep"
+
+# 表示名「マイク (2- fifine Microphone)」の番号は変わりうるので毎回探す (dshow の代替名指定はほぼ無音になった)
+DEVICE_MATCH = os.environ.get("SLEEPREC_DEVICE", "fifine")
+PS = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+WIN = "/mnt/c/Windows/System32/"
+WINDOW = 0.5  # level.log 1 行あたりの秒数
+LEVEL_FILTER = ("aresample=16000,asetnsamples=n=8000:p=0,"
+                "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file={file}:direct=1")
+
+
+def win_ffmpeg():
+    hits = glob.glob("/mnt/c/Users/bambo/AppData/Local/Microsoft/WinGet/Packages/Gyan.FFmpeg*/*/bin/ffmpeg.exe")
+    if not hits:
+        sys.exit("Windows の ffmpeg が見つからない: winget install Gyan.FFmpeg")
+    return hits[0]
+
+
+def find_device():
+    r = subprocess.run([win_ffmpeg(), "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+                       capture_output=True, stdin=subprocess.DEVNULL, cwd="/mnt/c")
+    for name in re.findall(r'"([^"]+)" \(audio\)', r.stderr.decode("utf-8", "replace")):
+        if DEVICE_MATCH.lower() in name.lower():
+            return name
+    sys.exit(f"マイク ({DEVICE_MATCH}) が見つからない")
+
+
+def to_win(path):
+    return subprocess.run(["wslpath", "-w", path], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def ps(cmd):
+    r = subprocess.run([PS, "-NoProfile", "-Command", cmd], capture_output=True, stdin=subprocess.DEVNULL, cwd="/mnt/c")
+    return r.stdout.decode("utf-8", "replace").replace("\r", "").strip()
+
+
+def nights():
+    return sorted(d for d in glob.glob(f"{ROOT}/2*") if os.path.isdir(d))
+
+
+def pid_alive(pid):
+    out = subprocess.run([WIN + "tasklist.exe", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, cwd="/mnt/c").stdout
+    return b"ffmpeg" in out
+
+
+def current():
+    """録音中の夜のディレクトリ (なければ None)。"""
+    for d in reversed(nights()):
+        try:
+            pid = int(open(f"{d}/pid").read())
+        except (OSError, ValueError):
+            continue
+        return d if pid_alive(pid) else None
+    return None
+
+
+def start(until):
+    d = current()
+    if d:
+        print(f"録音中: {d}")
+        return d
+    now = datetime.now()
+    end = datetime.combine(now.date(), datetime.strptime(until, "%H:%M").time())
+    if end <= now:
+        end += timedelta(days=1)
+    d = f"{ROOT}/{now:%Y%m%d_%H%M}"
+    os.makedirs(d)
+    args = ["-hide_banner", "-loglevel", "warning", "-nostdin", "-f", "dshow", "-i", f"audio={find_device()}",
+            "-t", str(int((end - now).total_seconds())), "-ac", "1",
+            "-af", LEVEL_FILTER.format(file="level.log"),
+            "-f", "segment", "-segment_time", "60", "-reset_timestamps", "1", "-strftime", "1",
+            "-c:a", "flac", "rec_%Y%m%d_%H%M%S.ogg"]
+    # 素の flac は segment だと再生時間が入らないので Ogg に包む。Ogg は閉じるまで書き出されないので、
+    # PC が落ちたときや stop (強制終了) で失うのは最後の 1 分だけになるよう 60 秒ごとに分ける
+    q = lambda s: "'" + s.replace("'", "''") + "'"
+    # Start-Process は引数を空白でつなぐだけなので、空白入りの引数は " で囲む。
+    # 日本語のデバイス名がコマンドライン経由だと化けるので BOM 付き UTF-8 の .ps1 に書いて -File で渡す。
+    # 子の ffmpeg が PowerShell の stdout を握り続けるので、PID はパイプでなくファイルで受け取る
+    wd = to_win(d)
+    with open(f"{d}/start.ps1", "w", encoding="utf-8-sig") as f:
+        f.write(f"(Start-Process -FilePath {q(to_win(win_ffmpeg()))} -ArgumentList {','.join(q(f'"{x}"' if ' ' in x else x) for x in args)} "
+                f"-WorkingDirectory {q(wd)} -WindowStyle Hidden -RedirectStandardError {q(wd + chr(92) + 'ffmpeg.log')} "
+                f"-PassThru).Id | Set-Content -Encoding ascii {q(wd + chr(92) + 'pid')}\n")
+    # WSL 側では PowerShell が子の ffmpeg 終了まで返らないので、待たずに pid ファイルが出るのを待つ
+    open(f"{d}/until", "w").write(end.isoformat(timespec="minutes"))
+    subprocess.Popen([PS, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", wd + "\\start.ps1"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/mnt/c",
+                     start_new_session=True)
+    for _ in range(60):
+        if os.path.getsize(f"{d}/pid") if os.path.exists(f"{d}/pid") else 0:
+            break
+        time.sleep(0.5)
+    else:
+        sys.exit(f"起動に失敗: {d}")
+    pid = open(f"{d}/pid").read().strip()
+    print(f"録音開始: {d} (~{end:%m/%d %H:%M}, pid {pid})")
+    return d
+
+
+def stop():
+    d = current()
+    if not d:
+        print("録音していない")
+        return
+    pid = open(f"{d}/pid").read().strip()
+    # /F なしだと ffmpeg が終了処理をしてファイルを閉じる。応答しなければ強制終了する
+    subprocess.run([WIN + "taskkill.exe", "/PID", pid], capture_output=True, cwd="/mnt/c")
+    for _ in range(20):
+        if not pid_alive(pid):
+            break
+        time.sleep(0.5)
+    else:
+        subprocess.run([WIN + "taskkill.exe", "/F", "/PID", pid], capture_output=True, cwd="/mnt/c")
+    for f in glob.glob(f"{d}/rec_*"):  # 強制終了で中身が書き出されなかった最後の 1 分
+        if os.path.getsize(f) == 0:
+            os.remove(f)
+    print(f"停止: {d}")
+
+
+def read_levels(path, pos):
+    """level.log の pos 以降を読んで [dB, ...] と新しい pos を返す。"""
+    out = []
+    try:
+        with open(path) as f:
+            f.seek(pos)
+            for line in f:
+                if not line.endswith("\n"):
+                    break
+                pos += len(line)
+                if line.startswith("lavfi"):
+                    v = line.split("=", 1)[1]
+                    out.append(-90.0 if "inf" in v else max(-90.0, float(v)))
+    except FileNotFoundError:
+        pass
+    return out, pos
+
+
+
+
+def braille_wave(levels, width, rows, lo, hi):
+    """音量の包絡線を中央線から上下対称に描く。1 文字 = 横 2 サンプル × 縦 4 ドット (btop と同じ点字ドット)。"""
+    half = rows * 2  # 中央から片側のドット数
+    lines = [[0] * width for _ in range(rows)]
+    cols_c = [-100.0] * width
+    data = levels[-width * 2:]
+    off = width * 2 - len(data)
+    for i, v in enumerate(data):
+        x = off + i
+        c, sub = divmod(x, 2)
+        cols_c[c] = max(cols_c[c], v)
+        amp = round(min(1.0, max(0.0, (v - lo) / (hi - lo))) * half)
+        for k in range(-amp, amp + 1):
+            y = min(rows * 4 - 1, half - k)
+            r, dy = divmod(y, 4)
+            lines[r][c] |= (0x01, 0x02, 0x04, 0x40)[dy] if sub == 0 else (0x08, 0x10, 0x20, 0x80)[dy]
+    return ["".join(f"\033[{color(cols_c[c])}m{chr(0x2800 + b)}" if b else " " for c, b in enumerate(row)) for row in lines]
+
+
+def color(db):
+    return 32 if db < -60 else 33 if db < -45 else 31
+
+
+def view():
+    d = current() or (nights() or [None])[-1]
+    if not d:
+        sys.exit("まだ録音がない: sleeprec start")
+    levels, pos = [], 0
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    sys.stdout.write("\033[?1049h\033[?25l")
+    try:
+        last_check, live = 0, False
+        while True:
+            new, pos = read_levels(f"{d}/level.log", pos)
+            levels += new
+            if time.time() - last_check > 10:
+                live, last_check = bool(current()), time.time()
+            cols, rows = shutil.get_terminal_size()
+            h = max(4, rows - 7)
+            shown = levels[-(cols - 1) * 2:]
+            segs = glob.glob(f"{d}/rec_*.[fo][lg][ag]*")
+            size = sum(os.path.getsize(s) for s in segs) / 1e6
+            free = shutil.disk_usage(ROOT).free / 1e9
+            now_db = levels[-1] if levels else -90
+            peak = max(levels[-120:], default=-90)
+            until = open(f"{d}/until").read() if os.path.exists(f"{d}/until") else "?"
+            el = timedelta(seconds=int(len(levels) * WINDOW))
+            state = "\033[1;31m● REC\033[0m" if live else "\033[2m■ 停止中\033[0m"
+            out = ["\033[H\033[2J",
+                   f" {state}  {os.path.basename(d)}  経過 {el}  終了予定 {until[-5:]}  {datetime.now():%H:%M:%S}\n",
+                   f" 現在 \033[{color(now_db)}m{now_db:6.1f} dB\033[0m   直近1分のピーク \033[{color(peak)}m{peak:6.1f} dB\033[0m"
+                   f"   {len(segs)} ファイル {size:.0f}MB  空き {free:.0f}GB\n\n"]
+            # 縦軸は直近 5 分の背景音 (中央値) を基準に自動で合わせ、背景より大きい音だけが振れるようにする
+            lo = statistics.median(levels[-600:]) + 2 if levels else -90.0
+            hi = lo + 35
+            for row in braille_wave(levels, cols - 1, h, lo, hi):
+                out.append(f" {row}\033[0m\n")
+            out.append(f"\033[2m ← {len(shown) * WINDOW:.0f} 秒  背景 {lo - 2:.0f} dB   (q で閉じる。録音は続く)\033[0m")
+            sys.stdout.write("".join(out))
+            sys.stdout.flush()
+            if select.select([sys.stdin], [], [], 0.25)[0] and sys.stdin.read(1) in "qQ":
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\033[?25h\033[?1049l")
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def status():
+    d = current()
+    print(f"録音中: {d}" if d else f"録音していない (最新: {(nights() or ['なし'])[-1]})")
+
+
+def seg_start(path):
+    m = re.search(r"rec_(\d{8}_\d{6})", path)
+    return datetime.strptime(m.group(1), "%Y%m%d_%H%M%S")
+
+
+def report(d, transcribe):
+    segs = sorted(glob.glob(f"{d}/rec_*.[fo][lg][ag]*"))
+    if not segs:
+        sys.exit(f"録音ファイルがない: {d}")
+    # 各ファイルの 0.5 秒ごとの RMS を測り、ファイル名の開始時刻から実時刻を付ける
+    windows = []  # (datetime, dB, seg, offset)
+    for s in segs:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-i", s, "-af", LEVEL_FILTER.format(file="-"),
+                            "-f", "null", "-"], capture_output=True, text=True)
+        t0 = seg_start(s)
+        for i, v in enumerate(re.findall(r"RMS_level=(\S+)", r.stdout)):
+            db = -90.0 if "inf" in v else max(-90.0, float(v))
+            windows.append((t0 + timedelta(seconds=i * WINDOW), db, s, i * WINDOW))
+    floor = statistics.median(w[1] for w in windows)
+    th = floor + float(os.environ.get("SLEEPREC_MARGIN_DB", 15))
+    # ponytail: 背景の中央値 + 15dB を超えた区間を拾うだけの素朴な検出。エアコン等で誤検出が多ければ帯域フィルタを足す
+    events, cur = [], None
+    for i, (t, db, s, off) in enumerate(windows):
+        if db < th:
+            continue
+        if cur and cur["seg"] == s and off - cur["end"] <= 1.5:
+            cur["end"], cur["peak"] = off + WINDOW, max(cur["peak"], db)
+        else:
+            cur = {"seg": s, "start": off, "end": off + WINDOW, "peak": db, "time": t}
+            events.append(cur)
+    top = sorted(events, key=lambda e: e["peak"], reverse=True)[:10]
+    clips = f"{d}/clips"
+    shutil.rmtree(clips, ignore_errors=True)
+    os.makedirs(clips)
+    out = []
+    for e in sorted(top, key=lambda e: e["time"]):
+        ss = max(0.0, e["start"] - 1)
+        dur = min(15.0, e["end"] + 1 - ss)
+        name = f"寝言候補_{e['time']:%H%M%S}.m4a"
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-ss", f"{ss:.2f}", "-t", f"{dur:.2f}",
+                        "-i", e["seg"], "-af", "loudnorm", "-ar", "16000", "-ac", "1", "-c:a", "aac", "-b:a", "32k",
+                        f"{clips}/{name}"], check=True)
+        out.append({"time": f"{e['time']:%H:%M:%S}", "dur": round(e["end"] - e["start"], 1),
+                    "peak_db": round(e["peak"], 1), "file": name, "text": None})
+    if transcribe and out:
+        texts = whisper([f"{clips}/{c['file']}" for c in out])
+        for c, t in zip(out, texts):
+            c["text"] = t
+    first, last = windows[0][0], windows[-1][0]
+    summary = {"dir": to_win(d), "clips_dir": to_win(clips), "from": f"{first:%m/%d %H:%M}", "to": f"{last:%H:%M}",
+               "recorded_min": round(len(windows) * WINDOW / 60), "floor_db": round(floor, 1),
+               "threshold_db": round(th, 1), "events": len(events), "clips": out}
+    json.dump(summary, open(f"{d}/summary.json", "w"), ensure_ascii=False, indent=1)
+    print(json.dumps(summary, ensure_ascii=False, indent=1))
+
+
+WHISPER = r"""
+import json, sys
+from faster_whisper import WhisperModel
+try:
+    m = WhisperModel("small", device="cuda", compute_type="int8")
+    m.transcribe(sys.argv[1])
+except Exception:
+    m = WhisperModel("small", device="cpu", compute_type="int8")
+res = []
+for p in sys.argv[1:]:
+    segs, _ = m.transcribe(p, language="ja", vad_filter=False)
+    res.append("".join(s.text for s in segs).strip())
+print(json.dumps(res, ensure_ascii=False))
+"""
+
+
+def whisper(paths):
+    # ponytail: 書き起こしは失敗しても音量ベースの結果だけで通知する
+    try:
+        r = subprocess.run(["uv", "run", "-q", "--no-project", "--with", "faster-whisper", "--with", "av<14", "python", "-I", "-c", WHISPER, *paths],
+                           capture_output=True, text=True, timeout=1800, cwd="/tmp")
+        if r.returncode:
+            raise RuntimeError(r.stderr[-500:])
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception as e:  # noqa: BLE001
+        print(f"書き起こし失敗: {e}", file=sys.stderr)
+        return [None] * len(paths)
+
+
+HALLUCINATIONS = ("ご視聴ありがとうございました", "チャンネル登録", "お疲れ様でした")
+
+
+def kind(text):
+    if not text:
+        return "物音・いびき?"
+    if any(h in text for h in HALLUCINATIONS) or len(set(text)) <= 2:
+        return "物音・うなり?"
+    return "寝言?"
+
+
+def addhub_call(tool, arguments):
+    """addhub MCP (Streamable HTTP) を直接呼ぶ。接続情報は claude の takenv プロジェクト設定から読む。"""
+    import urllib.request
+    conf = json.load(open(os.path.expanduser("~/.claude.json")))
+    srv = conf["projects"][os.path.expanduser("~/takenv")]["mcpServers"]["addhub"]
+    headers = {**srv.get("headers", {}), "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+
+    def post(body):
+        req = urllib.request.Request(srv["url"], json.dumps(body).encode(), headers)
+        with urllib.request.urlopen(req, timeout=120) as r:
+            if r.headers.get("Mcp-Session-Id"):
+                headers["Mcp-Session-Id"] = r.headers["Mcp-Session-Id"]
+            raw = r.read().decode()
+        datas = [l[5:].strip() for l in raw.splitlines() if l.startswith("data:")] or [raw]
+        return json.loads(datas[-1]) if datas[-1].strip() else {}
+
+    post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+          "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "sleeprec", "version": "1"}}})
+    post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    res = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+    if "error" in res or res.get("result", {}).get("isError"):
+        raise RuntimeError(json.dumps(res, ensure_ascii=False)[:500])
+    return res
+
+
+def notify(d):
+    import base64
+    s = json.load(open(f"{d}/summary.json"))
+    clips = s["clips"]
+    talk = [c for c in clips if kind(c["text"]) == "寝言?"]
+    lines = [f"**昨夜の寝言候補** {s['from']}〜{s['to']}（録音 {s['recorded_min']} 分、背景 {s['floor_db']} dB）", ""]
+    if clips:
+        lines += ["| 時刻 | 長さ | 書き起こし | 推定 |", "|---|---|---|---|"]
+        lines += [f"| {c['time']} | {c['dur']}秒 | {c['text'] or '—'} | {kind(c['text'])} |" for c in clips]
+    else:
+        lines.append("背景より大きい音はなかった。")
+    lines += ["", f"音声: `{s['clips_dir']}`"]
+    # 添付は寝言っぽいもの優先、次に大きい順で最大 5 件
+    pick = sorted(clips, key=lambda c: (kind(c["text"]) != "寝言?", -c["peak_db"]))[:5]
+    files = [{"filename": c["file"], "title": f"{c['time']} {c['text'] or ''}".strip(),
+              "contentBase64": base64.b64encode(open(f"{d}/clips/{c['file']}", "rb").read()).decode()} for c in pick]
+    msg = f"昨夜の寝言候補 {len(clips)} 件（うち言葉っぽいもの {len(talk)} 件）"
+    addhub_call("notify_me", {"message": msg, "markdown": "\n".join(lines), **({"files": files} if files else {})})
+    print(f"通知した: {msg}")
+
+
+def schedule(at):
+    me = os.environ.get("USER", "suzuki_takeo")
+    distro = os.environ.get("WSL_DISTRO_NAME", "Ubuntu-24.04")
+    cmd = f'wsl.exe -d {distro} -u {me} -- zsh -lic "{os.path.realpath(__file__)} morning >> /tmp/sleeprec-morning.log 2>&1"'
+    r = subprocess.run([WIN + "schtasks.exe", "/Create", "/F", "/TN", "SleepRec-Morning", "/SC", "DAILY", "/ST", at, "/TR", cmd],
+                       capture_output=True, cwd="/mnt/c")
+    print(r.stdout.decode("cp932", "replace").strip() or r.stderr.decode("cp932", "replace").strip())
+
+
+def pick_dir(args):
+    return os.path.abspath(args[0]) if args and not args[0].startswith("-") else (nights() or [sys.exit("録音がない")])[-1]
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a.pop(0) if a and not a[0].startswith("-") else "start"
+    if cmd == "start":
+        until = a[a.index("--until") + 1] if "--until" in a else "08:55"
+        start(until)
+        time.sleep(3)
+        view()
+    elif cmd == "view":
+        view()
+    elif cmd == "status":
+        status()
+    elif cmd == "stop":
+        stop()
+    elif cmd == "report":
+        report(pick_dir(a), "--transcribe" in a)
+    elif cmd == "notify":
+        notify(pick_dir(a))
+    elif cmd == "morning":
+        d = pick_dir(a)
+        if time.time() - os.path.getmtime(d) > 18 * 3600:
+            sys.exit(f"昨夜の録音がない (最新: {d})")
+        report(d, True)
+        notify(d)
+    elif cmd == "schedule":
+        schedule(a[0] if a else "09:00")
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

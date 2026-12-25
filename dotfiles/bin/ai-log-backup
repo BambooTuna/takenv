@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# ai-log-backup — Claude / Codex / agy の会話ログを E ドライブへ追加コピーする
+#
+# cron: 0 4 * * * ~/takenv/dotfiles/bin/ai-log-backup >> ~/.local/state/ai-log-backup.log 2>&1
+# コピー先からは何も消さない（rsync に --delete を付けない）。認証情報はコピーしない。
+# ponytail: 世代は持たず、変更されたファイルは上書きする。元の破損まで備えるなら --backup-dir を足す
+set -uo pipefail
+
+MOUNT=/mnt/e
+DEST=$MOUNT/ai-log-backup
+rc=0
+fail() { echo "NG: $*" >&2; rc=1; }
+
+# 未マウント時に WSL 側のディスクへ書かない
+mountpoint -q "$MOUNT" || { echo "$(date '+%F %T') NG: $MOUNT 未マウント" >&2; exit 1; }
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/ai-log-backup.lock"
+flock -n 9 || { echo "$(date '+%F %T') 実行中のためスキップ"; exit 0; }
+renice -n 19 $$ >/dev/null; ionice -c3 -p $$ 2>/dev/null
+tmp=$(mktemp -d "$HOME/.cache/ai-log-backup.XXXXXX") || exit 1
+trap 'rm -rf "$tmp"' EXIT
+
+copy() { # copy <元> <コピー先ディレクトリ>
+  [ -e "$1" ] || return 0
+  mkdir -p "$2"
+  rsync -rt --modify-window=1 --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' "$1" "$2/"
+  local r=$?
+  [ $r -eq 0 ] || [ $r -eq 24 ] || fail "rsync($r) $1" # 24 = コピー中に元が消えた
+}
+
+copy_db() { # 使用中でも整合の取れたコピーを作る
+  local src=$1 dst=$2/${1##*/} t=$tmp/db
+  [ -e "$src" ] || return 0
+  if [ -e "$dst" ] && [ ! "$src" -nt "$dst" ] && { [ ! -s "$src-wal" ] || [ ! "$src-wal" -nt "$dst" ]; }; then return 0; fi
+  mkdir -p "$2"; rm -f "$t"; touch "$tmp/start"
+  sqlite3 -readonly "$src" ".timeout 10000" ".backup '$t'" &&
+    [ "$(sqlite3 -readonly "$t" 'PRAGMA quick_check')" = ok ] &&
+    touch -r "$tmp/start" "$t" && cp --preserve=timestamps "$t" "$dst.tmp" && mv -f "$dst.tmp" "$dst" ||
+    fail "sqlite $src"
+}
+
+echo "$(date '+%F %T') 開始"
+copy ~/.claude/projects/ "$DEST/claude/projects"
+copy ~/.claude/history.jsonl "$DEST/claude"
+copy ~/.codex/sessions/ "$DEST/codex/sessions"
+copy ~/.codex/archived_sessions/ "$DEST/codex/archived_sessions"
+for f in history.jsonl session_index.jsonl; do copy ~/.codex/$f "$DEST/codex"; done
+for f in ~/.codex/thread_history_*.sqlite ~/.codex/state_*.sqlite; do copy_db "$f" "$DEST/codex"; done
+A=~/.gemini/antigravity-cli
+for d in brain conversations annotations implicit; do copy "$A/$d/" "$DEST/agy/$d"; done
+copy $A/history.jsonl "$DEST/agy"
+for f in $A/conversations/*.db; do copy_db "$f" "$DEST/agy/conversations"; done
+copy_db $A/conversation_summaries.db "$DEST/agy"
+echo "$(date '+%F %T') 終了 rc=$rc"
+exit $rc

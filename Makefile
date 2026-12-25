@@ -28,7 +28,8 @@ DOTFILES := \
 	$(HOME)/.local/bin/fwd:dotfiles/bin/fwd \
 	$(HOME)/.local/bin/killport:dotfiles/bin/killport \
 	$(HOME)/.local/bin/pcpow:dotfiles/bin/pcpow \
-	$(HOME)/.local/bin/member:dotfiles/bin/member
+	$(HOME)/.local/bin/member:dotfiles/bin/member \
+	$(HOME)/.local/bin/sleeprec:dotfiles/bin/sleeprec
 
 # 環境変数 TAKENV_LINK_BACKUP=1 で既存ファイルを .bak に退避してリンクを張る（bootstrap.sh が使用）
 link:
