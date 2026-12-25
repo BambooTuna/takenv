@@ -2,11 +2,15 @@
 instanceIdleTimeout=-1
 
 [wsl2]
-memory=40GB
+memory=88GB
 processors=12
 swap=16GB
 vmIdleTimeout=-1
 nestedVirtualization=true
+
+# WSL のクラッシュダンプ収集を無効化 (-1)。0 は「無制限」扱いなので注意。
+# Chrome の巨大な仮想アドレス空間が実体化され、1 個 283GB のダンプで C: が埋まったため。
+maxCrashDumpCount=-1
 
 # mirrored ネットワーキング: Windows の NIC を WSL が直接借りる (二重 NAT 解消)。
 # 目的:
