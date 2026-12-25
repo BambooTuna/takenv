@@ -21,3 +21,7 @@ tmp/
 
 # Python bytecode キャッシュ
 __pycache__/
+
+# addhub の取得ファイル・個人の下書き（顧客資料を含むため public リポに入れない）
+/.addhub/
+/podcast-*.txt

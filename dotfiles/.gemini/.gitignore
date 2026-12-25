@@ -9,3 +9,5 @@ trustedFolders.json
 oauth_creds.json
 google_accounts.json
 user_id
+# agy の会話ログ・認証トークン
+antigravity-cli/

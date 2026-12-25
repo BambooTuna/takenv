@@ -35,3 +35,13 @@ memory
 
 # マシン固有の自動生成物（Claude Codeが再生成する）
 chrome
+
+# 認証情報の書き込み途中に残る一時ファイル
+.credentials.json.tmp.*
+
+# 実行時の生成物・作業用の置き場
+/feedback/
+/rm-guard/
+/scratch/
+/scratchpad/
+/state/

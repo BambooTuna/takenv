@@ -20,3 +20,11 @@ session_index.jsonl
 shell_snapshots
 models_cache.json
 .sandbox_migration
+
+# 実行時の生成物（デーモン本体・ロック・利用状況）
+/packages/
+/app-server-control/
+/app-server-daemon/
+/tui-thread-reference-capabilities/
+/slash_command_usage.json
+*.lock
